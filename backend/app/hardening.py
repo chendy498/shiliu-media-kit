@@ -15,6 +15,7 @@ from .auth import get_current_user
 from .config import settings
 from .db import get_db
 from .models import User
+from .limits import enforce_rate_limit
 
 router = APIRouter(prefix="/api/v1/auth", tags=["security"])
 
@@ -62,6 +63,7 @@ def verify_email(token: str, db: Session = Depends(get_db)):
 
 @router.post("/verification/resend")
 def resend_verification(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    enforce_rate_limit("verification-resend", str(user.id), 3, 3600)
     if user.email_verified:
         return {"ok": True, "message": "Email already verified"}
     try:
@@ -80,6 +82,7 @@ def mfa_setup(user: User = Depends(get_current_user), db: Session = Depends(get_
 
 @router.post("/mfa/enable")
 def mfa_enable(payload: dict, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    enforce_rate_limit("mfa-enable", str(user.id), 5, 900)
     if not user.mfa_secret_encrypted:
         raise HTTPException(status_code=409, detail="Create an MFA secret first")
     secret = _cipher().decrypt(user.mfa_secret_encrypted.encode()).decode()
@@ -92,6 +95,7 @@ def mfa_enable(payload: dict, user: User = Depends(get_current_user), db: Sessio
 
 @router.post("/mfa/disable")
 def mfa_disable(payload: dict, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    enforce_rate_limit("mfa-disable", str(user.id), 5, 900)
     if not user.mfa_enabled or not user.mfa_secret_encrypted:
         raise HTTPException(status_code=409, detail="MFA is not enabled")
     secret = _cipher().decrypt(user.mfa_secret_encrypted.encode()).decode()

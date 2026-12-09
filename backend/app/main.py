@@ -34,8 +34,8 @@ async def lifespan(app: FastAPI):
     # Admin is provisioned only when explicit credentials are supplied via environment.
     if bool(settings.admin_email) != bool(settings.admin_password):
         raise RuntimeError("ADMIN_EMAIL 和 ADMIN_PASSWORD 必须同时配置")
-    if settings.app_env.lower() == "production" and (not settings.smtp_host or not settings.smtp_from):
-        raise RuntimeError("生产环境必须配置 SMTP_HOST 和 SMTP_FROM")
+    if settings.app_env.lower() == "production" and (not settings.smtp_host or not settings.smtp_from or not settings.smtp_starttls):
+        raise RuntimeError("生产环境必须配置 SMTP_HOST、SMTP_FROM 并启用 STARTTLS")
     if settings.app_env.lower() == "production" and not settings.egress_proxy:
         raise RuntimeError("生产环境必须配置受控 EGRESS_PROXY")
     if settings.admin_email and settings.admin_password:
