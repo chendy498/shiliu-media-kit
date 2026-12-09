@@ -1,14 +1,13 @@
 services:
   web:
     build: ./frontend
-    ports:
-      - "3000:3000"
+    ports: ["3000:3000"]
     environment:
       NEXT_TELEMETRY_DISABLED: "1"
       API_INTERNAL_URL: "http://api:8000"
+    networks: [internal]
     depends_on:
-      api:
-        condition: service_healthy
+      api: {condition: service_healthy}
     restart: unless-stopped
 
   api:
@@ -16,6 +15,7 @@ services:
     environment:
       DATABASE_URL: "postgresql+psycopg://shiliu:${POSTGRES_PASSWORD:-local-dev-password}@db:5432/shiliu"
       REDIS_URL: "redis://redis:6379/0"
+      EGRESS_PROXY: "http://egress:3128"
       CORS_ORIGINS: "${CORS_ORIGINS:-http://localhost:3000}"
       APP_ENV: "${APP_ENV:-development}"
       JWT_SECRET: "${JWT_SECRET:-development-only-change-me-before-deploy}"
@@ -23,13 +23,20 @@ services:
       ADMIN_EMAIL: "${ADMIN_EMAIL:-}"
       ADMIN_PASSWORD: "${ADMIN_PASSWORD:-}"
       REGISTRATION_ENABLED: "${REGISTRATION_ENABLED:-true}"
-    volumes:
-      - "media_data:/data/media"
+      PUBLIC_BASE_URL: "${PUBLIC_BASE_URL:-http://localhost:8000}"
+      SMTP_HOST: "${SMTP_HOST:-}"
+      SMTP_PORT: "${SMTP_PORT:-587}"
+      SMTP_USER: "${SMTP_USER:-}"
+      SMTP_PASSWORD: "${SMTP_PASSWORD:-}"
+      SMTP_FROM: "${SMTP_FROM:-}"
+      SMTP_STARTTLS: "${SMTP_STARTTLS:-true}"
+      STORAGE_QUOTA_BYTES: "${STORAGE_QUOTA_BYTES:-5368709120}"
+    volumes: ["media_data:/data/media"]
+    networks: [internal, outbound]
     depends_on:
-      db:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
+      db: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      egress: {condition: service_started}
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
       interval: 10s
@@ -44,11 +51,31 @@ services:
     environment:
       DATABASE_URL: "postgresql+psycopg://shiliu:${POSTGRES_PASSWORD:-local-dev-password}@db:5432/shiliu"
       REDIS_URL: "redis://redis:6379/0"
-    volumes:
-      - "media_data:/data/media"
+      EGRESS_PROXY: "http://egress:3128"
+    volumes: ["media_data:/data/media"]
+    networks: [internal]
     depends_on:
-      api:
-        condition: service_healthy
+      api: {condition: service_healthy}
+      egress: {condition: service_started}
+    restart: unless-stopped
+
+  beat:
+    build: ./backend
+    command: ["celery", "-A", "app.celery_app.celery", "beat", "--loglevel=INFO"]
+    environment:
+      DATABASE_URL: "postgresql+psycopg://shiliu:${POSTGRES_PASSWORD:-local-dev-password}@db:5432/shiliu"
+      REDIS_URL: "redis://redis:6379/0"
+    networks: [internal]
+    depends_on:
+      db: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    restart: unless-stopped
+
+  egress:
+    image: ubuntu/squid:latest
+    volumes: ["./infra/squid.conf:/etc/squid/squid.conf:ro"]
+    expose: ["3128"]
+    networks: [internal, outbound]
     restart: unless-stopped
 
   db:
@@ -57,8 +84,8 @@ services:
       POSTGRES_DB: shiliu
       POSTGRES_USER: shiliu
       POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-local-dev-password}"
-    volumes:
-      - "postgres_data:/var/lib/postgresql/data"
+    volumes: ["postgres_data:/var/lib/postgresql/data"]
+    networks: [internal]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U shiliu -d shiliu"]
       interval: 5s
@@ -69,8 +96,8 @@ services:
   redis:
     image: redis:7-alpine
     command: ["redis-server", "--appendonly", "yes"]
-    volumes:
-      - "redis_data:/data"
+    volumes: ["redis_data:/data"]
+    networks: [internal]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -82,3 +109,9 @@ volumes:
   postgres_data:
   redis_data:
   media_data:
+
+networks:
+  internal:
+    internal: true
+  outbound:
+    driver: bridge

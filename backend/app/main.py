@@ -1,5 +1,8 @@
 from contextlib import asynccontextmanager
 from pathlib import Path
+from .hardening import router as security_router, send_verification
+import pyotp, base64, hashlib, jwt
+from cryptography.fernet import Fernet
 from uuid import UUID
 from fastapi import FastAPI, Depends, HTTPException, Request, Response
 from fastapi.responses import FileResponse
@@ -8,7 +11,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import select, func, desc
 from .config import settings
 from .db import get_db, SessionLocal
-from .models import ParseTask, User
+from .models import ParseTask, User, AuditLog
 from .schemas import (
     ParseRequest, BulkParseRequest, TaskResponse, DownloadRequest,
     RegisterRequest, LoginRequest, UserResponse, AdminUserUpdate,
@@ -31,6 +34,10 @@ async def lifespan(app: FastAPI):
     # Admin is provisioned only when explicit credentials are supplied via environment.
     if bool(settings.admin_email) != bool(settings.admin_password):
         raise RuntimeError("ADMIN_EMAIL 和 ADMIN_PASSWORD 必须同时配置")
+    if settings.app_env.lower() == "production" and (not settings.smtp_host or not settings.smtp_from or not settings.smtp_starttls):
+        raise RuntimeError("生产环境必须配置 SMTP_HOST、SMTP_FROM 并启用 STARTTLS")
+    if settings.app_env.lower() == "production" and not settings.egress_proxy:
+        raise RuntimeError("生产环境必须配置受控 EGRESS_PROXY")
     if settings.admin_email and settings.admin_password:
         if len(settings.admin_password) < 12:
             raise RuntimeError("ADMIN_PASSWORD 至少需要 12 个字符")
@@ -44,7 +51,8 @@ async def lifespan(app: FastAPI):
                 raise RuntimeError("ADMIN_EMAIL 已被普通用户占用；请在数据库中审慎调整管理员角色")
     yield
 
-app = FastAPI(title="Shiliu Media API", version="0.4.0", lifespan=lifespan)
+app = FastAPI(title="Shiliu Media API", version="0.5.0", lifespan=lifespan)
+app.include_router(security_router)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[x.strip() for x in settings.cors_origins.split(",") if x.strip()],
@@ -62,6 +70,37 @@ async def csrf_origin_guard(request: Request, call_next):
             from fastapi.responses import JSONResponse
             return JSONResponse({"detail": "请求来源校验失败"}, status_code=403)
     return await call_next(request)
+
+@app.middleware("http")
+async def audit_http_mutations(request: Request, call_next):
+    response = await call_next(request)
+    if request.method in {"POST", "PATCH", "PUT", "DELETE"} or request.url.path == "/api/v1/auth/verify-email":
+        actor_id = None
+        token = request.cookies.get(COOKIE_NAME)
+        auth_header = request.headers.get("authorization", "")
+        if auth_header.lower().startswith("bearer "):
+            token = auth_header[7:].strip()
+        if token:
+            try:
+                claims = jwt.decode(token, settings.jwt_secret, algorithms=[settings.jwt_algorithm],
+                                    issuer="shiliu-api", audience="shiliu-web")
+                actor_id = UUID(claims["sub"])
+            except Exception:
+                actor_id = None
+        try:
+            with SessionLocal() as audit_db:
+                audit_db.add(AuditLog(actor_user_id=actor_id, action="http.request",
+                                      target=request.method + " " + request.url.path,
+                                      ip_address=client_identity(request)))
+                audit_db.commit()
+        except Exception:
+            # Do not turn a completed application response into a 500 due to a secondary audit write.
+            pass
+    return response
+
+def audit(db: Session, action: str, request: Request, user: User | None = None, target: str | None = None):
+    db.add(AuditLog(actor_user_id=user.id if user else None, action=action, target=target, ip_address=client_identity(request)))
+    db.commit()
 
 def client_identity(request: Request) -> str:
     # Do not trust arbitrary X-Forwarded-For values unless the reverse proxy is configured to overwrite them.
@@ -98,10 +137,17 @@ def register(payload: RegisterRequest, request: Request, db: Session = Depends(g
     email = str(payload.email).strip().lower()
     if db.scalar(select(User).where(User.email == email)):
         raise HTTPException(status_code=409, detail="该邮箱已注册")
-    user = User(email=email, password_hash=hash_password(payload.password), role="user")
+    user = User(email=email, password_hash=hash_password(payload.password), role="user", storage_quota_bytes=settings.storage_quota_bytes)
     db.add(user)
     db.commit()
     db.refresh(user)
+    audit(db, 'auth.register', request, user, str(user.id))
+    try:
+        send_verification(user)
+    except Exception:
+        db.delete(user)
+        db.commit()
+        raise HTTPException(status_code=503, detail='验证邮件发送失败，请检查邮件服务配置')
     return user
 
 @app.post("/api/v1/auth/login", response_model=UserResponse)
@@ -111,17 +157,29 @@ def login(payload: LoginRequest, request: Request, response: Response, db: Sessi
     enforce_rate_limit("login-account", email, 8, 900)
     user = db.scalar(select(User).where(User.email == email))
     if not user or not verify_password(payload.password, user.password_hash) or not user.is_active:
+        audit(db, "auth.login_failed", request, target=email)
         raise HTTPException(status_code=401, detail="邮箱或密码错误")
+    if user.mfa_enabled:
+        if not payload.totp_code or not user.mfa_secret_encrypted:
+            raise HTTPException(status_code=401, detail='需要多重身份验证码')
+        key = base64.urlsafe_b64encode(hashlib.sha256(settings.jwt_secret.encode()).digest())
+        secret = Fernet(key).decrypt(user.mfa_secret_encrypted.encode()).decode()
+        if not pyotp.TOTP(secret).verify(payload.totp_code, valid_window=1):
+            raise HTTPException(status_code=401, detail='多重身份验证码错误')
     token = create_access_token(user)
     response.set_cookie(
         key=COOKIE_NAME, value=token, httponly=True, secure=settings.cookie_secure,
         samesite="lax", max_age=settings.access_token_minutes * 60,
         path="/",
     )
+    audit(db, 'auth.login', request, user, str(user.id))
     return user
 
 @app.post("/api/v1/auth/logout")
-def logout(response: Response):
+def logout(request: Request, response: Response, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    user.token_version += 1
+    db.commit()
+    audit(db, 'auth.logout', request, user, str(user.id))
     response.delete_cookie(COOKIE_NAME, path="/", httponly=True, secure=settings.cookie_secure, samesite="lax")
     return {"ok": True}
 
@@ -132,11 +190,17 @@ def auth_me(user: User = Depends(get_current_user)):
 @app.post("/api/v1/parse", response_model=TaskResponse, status_code=202)
 def parse_one(payload: ParseRequest, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     enforce_rate_limit("parse", str(user.id), 30, 60)
+    if settings.app_env.lower() == "production" and not user.email_verified:
+        raise HTTPException(status_code=403, detail="请先完成邮箱验证")
+    audit(db, "parse.create", request, user)
     return create_task(str(payload.url), user, db)
 
 @app.post("/api/v1/parse/bulk", response_model=list[TaskResponse], status_code=202)
 def parse_bulk(payload: BulkParseRequest, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     enforce_rate_limit("parse", str(user.id), 10, 60)
+    if settings.app_env.lower() == "production" and not user.email_verified:
+        raise HTTPException(status_code=403, detail="请先完成邮箱验证")
+    audit(db, "parse.bulk_create", request, user)
     if len(payload.urls) > settings.max_bulk_urls:
         raise HTTPException(status_code=400, detail=f"单次最多 {settings.max_bulk_urls} 条链接")
     return [create_task(str(url), user, db) for url in payload.urls]
@@ -151,12 +215,16 @@ def get_task(task_id: UUID, user: User = Depends(get_current_user), db: Session 
     return owned_task(task_id, user, db)
 
 @app.post("/api/v1/tasks/{task_id}/download", response_model=TaskResponse, status_code=202)
-def request_download(task_id: UUID, payload: DownloadRequest, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def request_download(task_id: UUID, payload: DownloadRequest, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     row = owned_task(task_id, user, db)
     if row.status != "succeeded":
         raise HTTPException(status_code=409, detail="请先等待解析成功")
     if row.download_status in {"queued", "processing", "succeeded"}:
         return row
+    used = sum(p.stat().st_size for p in Path("/data/media").glob(str(user.id) + "/**/*") if p.is_file())
+    if used >= user.storage_quota_bytes:
+        raise HTTPException(status_code=413, detail="存储空间配额已用完")
+    audit(db, "download.request", request, user, str(task_id))
     row.download_status = "queued"
     row.download_error = None
     db.commit()
@@ -192,7 +260,7 @@ def admin_users(admin: User = Depends(require_admin), db: Session = Depends(get_
     return list(db.scalars(select(User).order_by(desc(User.created_at)).limit(limit)))
 
 @app.patch("/api/v1/admin/users/{user_id}", response_model=UserResponse)
-def admin_update_user(user_id: UUID, payload: AdminUserUpdate, admin: User = Depends(require_admin), db: Session = Depends(get_db)):
+def admin_update_user(user_id: UUID, payload: AdminUserUpdate, request: Request, admin: User = Depends(require_admin), db: Session = Depends(get_db)):
     target = db.get(User, user_id)
     if not target:
         raise HTTPException(status_code=404, detail="用户不存在")
@@ -203,9 +271,24 @@ def admin_update_user(user_id: UUID, payload: AdminUserUpdate, admin: User = Dep
         target.role = payload.role
     db.commit()
     db.refresh(target)
+    audit(db, 'admin.user.update', request, admin, str(target.id))
     return target
 
 @app.get("/api/v1/admin/tasks", response_model=list[TaskResponse])
 def admin_tasks(admin: User = Depends(require_admin), db: Session = Depends(get_db), limit: int = 100):
     limit = max(1, min(limit, 200))
     return list(db.scalars(select(ParseTask).order_by(desc(ParseTask.created_at)).limit(limit)))
+
+
+@app.post('/api/v1/auth/sessions/revoke-all')
+def revoke_all_sessions(request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    user.token_version += 1
+    db.commit()
+    audit(db, 'auth.sessions.revoke_all', request, user, str(user.id))
+    return {'ok': True, 'message': '所有会话已撤销，请重新登录'}
+
+@app.get('/api/v1/admin/audit')
+def admin_audit(admin: User = Depends(require_admin), db: Session = Depends(get_db), limit: int = 100):
+    limit = max(1, min(limit, 500))
+    rows = db.scalars(select(AuditLog).order_by(desc(AuditLog.created_at)).limit(limit))
+    return [{'id': x.id, 'actor_user_id': str(x.actor_user_id) if x.actor_user_id else None, 'action': x.action, 'target': x.target, 'ip_address': x.ip_address, 'created_at': x.created_at} for x in rows]

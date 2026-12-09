@@ -14,6 +14,15 @@ class Settings(BaseSettings):
     admin_email: str = ""
     admin_password: str = ""
     registration_enabled: bool = True
+    public_base_url: str = 'http://localhost:8000'
+    egress_proxy: str = ''
+    storage_quota_bytes: int = 5368709120
+    smtp_host: str = ''
+    smtp_port: int = 587
+    smtp_user: str = ''
+    smtp_password: str = ''
+    smtp_from: str = ''
+    smtp_starttls: bool = True
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
 settings = Settings()
