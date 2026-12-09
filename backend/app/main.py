@@ -1,7 +1,7 @@
 from contextlib import asynccontextmanager
 from pathlib import Path
 from .hardening import router as security_router, send_verification
-import pyotp, base64, hashlib
+import pyotp, base64, hashlib, jwt
 from cryptography.fernet import Fernet
 from uuid import UUID
 from fastapi import FastAPI, Depends, HTTPException, Request, Response
@@ -70,6 +70,33 @@ async def csrf_origin_guard(request: Request, call_next):
             from fastapi.responses import JSONResponse
             return JSONResponse({"detail": "请求来源校验失败"}, status_code=403)
     return await call_next(request)
+
+@app.middleware("http")
+async def audit_http_mutations(request: Request, call_next):
+    response = await call_next(request)
+    if request.method in {"POST", "PATCH", "PUT", "DELETE"} or request.url.path == "/api/v1/auth/verify-email":
+        actor_id = None
+        token = request.cookies.get(COOKIE_NAME)
+        auth_header = request.headers.get("authorization", "")
+        if auth_header.lower().startswith("bearer "):
+            token = auth_header[7:].strip()
+        if token:
+            try:
+                claims = jwt.decode(token, settings.jwt_secret, algorithms=[settings.jwt_algorithm],
+                                    issuer="shiliu-api", audience="shiliu-web")
+                actor_id = UUID(claims["sub"])
+            except Exception:
+                actor_id = None
+        try:
+            with SessionLocal() as audit_db:
+                audit_db.add(AuditLog(actor_user_id=actor_id, action="http.request",
+                                      target=request.method + " " + request.url.path,
+                                      ip_address=client_identity(request)))
+                audit_db.commit()
+        except Exception:
+            # Do not turn a completed application response into a 500 due to a secondary audit write.
+            pass
+    return response
 
 def audit(db: Session, action: str, request: Request, user: User | None = None, target: str | None = None):
     db.add(AuditLog(actor_user_id=user.id if user else None, action=action, target=target, ip_address=client_identity(request)))
