@@ -1,0 +1,11 @@
+fastapi==0.115.8
+uvicorn[standard]==0.34.0
+SQLAlchemy==2.0.38
+psycopg[binary]==3.2.5
+pydantic-settings==2.7.1
+celery[redis]==5.4.0
+alembic==1.14.1
+yt-dlp[default]==2026.12.06
+PyJWT==2.10.1
+pwdlib[argon2]==0.2.1
+email-validator==2.2.0
