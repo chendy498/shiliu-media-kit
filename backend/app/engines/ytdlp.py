@@ -40,7 +40,7 @@ class YtDlpEngine(MediaEngine):
         }
 
     def download(self, url: str, output_dir: Path, *, max_height: int | None = None,
-                 audio_only: bool = False) -> Path:
+                 audio_only: bool = False, max_filesize: int | None = None) -> Path:
         output_dir.mkdir(parents=True, exist_ok=True)
         if audio_only:
             fmt = "bestaudio/best"
@@ -54,6 +54,7 @@ class YtDlpEngine(MediaEngine):
             "format": fmt, "merge_output_format": "mp4",
             "restrictfilenames": True, "socket_timeout": 30,
             "retries": 2, "overwrites": False, "proxy": settings.egress_proxy or None,
+            "max_filesize": max_filesize,
         }
         with YoutubeDL(options) as ydl:
             info = ydl.extract_info(url, download=True)

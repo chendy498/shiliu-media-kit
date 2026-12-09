@@ -51,7 +51,8 @@ def download_media(self, task_id: str, max_height: int | None = None, audio_only
             _update(task_id, download_status="failed", download_error="任务所有者不存在")
             return
         used = sum(p.stat().st_size for p in MEDIA_ROOT.glob(str(owner.id) + "/**/*") if p.is_file())
-        if used >= owner.storage_quota_bytes:
+        remaining = max(0, owner.storage_quota_bytes - used)
+        if remaining <= 0:
             _update(task_id, download_status="failed", download_error="存储空间配额已用完")
             return
     task_dir = (MEDIA_ROOT / owner_id / task_id).resolve()
@@ -61,7 +62,7 @@ def download_media(self, task_id: str, max_height: int | None = None, audio_only
     _update(task_id, download_status="processing", download_error=None)
     try:
         engine = engine_for_url(source_url)
-        output = engine.download(source_url, task_dir, max_height=max_height, audio_only=audio_only)
+        output = engine.download(source_url, task_dir, max_height=max_height, audio_only=audio_only, max_filesize=remaining)
         with SessionLocal() as db:
             row = db.get(ParseTask, task_id)
             owner = db.get(User, row.user_id) if row and row.user_id else None

@@ -11,5 +11,5 @@ class MediaEngine(ABC):
 
     @abstractmethod
     def download(self, url: str, output_dir: Path, *, max_height: int | None = None,
-                 audio_only: bool = False) -> Path:
+                 audio_only: bool = False, max_filesize: int | None = None) -> Path:
         raise NotImplementedError

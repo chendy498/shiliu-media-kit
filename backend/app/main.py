@@ -110,7 +110,7 @@ def register(payload: RegisterRequest, request: Request, db: Session = Depends(g
     email = str(payload.email).strip().lower()
     if db.scalar(select(User).where(User.email == email)):
         raise HTTPException(status_code=409, detail="该邮箱已注册")
-    user = User(email=email, password_hash=hash_password(payload.password), role="user")
+    user = User(email=email, password_hash=hash_password(payload.password), role="user", storage_quota_bytes=settings.storage_quota_bytes)
     db.add(user)
     db.commit()
     db.refresh(user)
