@@ -13,4 +13,7 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install -r backend/requirements.txt
+      - run: python -m compileall -q backend/app
+      - run: PYTHONPATH=backend python -c "from app.main import app; print(app.title)"
+      - run: docker compose config -q
       - run: PYTHONPATH=backend pytest -q backend/tests
