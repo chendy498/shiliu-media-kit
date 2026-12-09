@@ -24,7 +24,7 @@ def verify_password(password: str, encoded: str) -> bool:
 
 def create_access_token(user: User) -> str:
     now = datetime.now(timezone.utc)
-    payload = {"sub": str(user.id), "role": user.role, "iat": now,
+    payload = {"sub": str(user.id), "role": user.role, "ver": user.token_version, "iat": now,
                "exp": now + timedelta(minutes=settings.access_token_minutes), "iss": "shiliu-api", "aud": "shiliu-web"}
     return jwt.encode(payload, settings.jwt_secret, algorithm=settings.jwt_algorithm)
 
@@ -42,8 +42,8 @@ def get_current_user(
     except (jwt.InvalidTokenError, KeyError, ValueError):
         raise HTTPException(status_code=401, detail="登录状态已失效，请重新登录")
     user = db.get(User, user_id)
-    if not user or not user.is_active:
-        raise HTTPException(status_code=401, detail="账号不可用")
+    if not user or not user.is_active or payload.get("ver") != user.token_version:
+        raise HTTPException(status_code=401, detail="登录状态已撤销或账号不可用")
     return user
 
 def require_admin(user: User = Depends(get_current_user)) -> User:
